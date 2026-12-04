@@ -1,0 +1,9 @@
+{
+  "service": "audit_target",
+  "sslmode": "verify-full",
+  "schemas": ["app"],
+  "assumed_routine_search_path": ["app", "public"],
+  "statement_timeout_ms": 10000,
+  "workload": false,
+  "include_source": false
+}

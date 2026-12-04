@@ -1,0 +1,49 @@
+name: PostgreSQL Cast Audit
+on:
+  push:
+    branches: [postgres]
+    paths:
+      - audit/cast_audit/**
+      - .github/workflows/cast-audit.yml
+  pull_request:
+    paths:
+      - audit/cast_audit/**
+      - .github/workflows/cast-audit.yml
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    name: PostgreSQL ${{ matrix.postgres }} cast audit
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [17, 18]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: audit_ci
+          POSTGRES_PASSWORD: isolated_ci_only
+          POSTGRES_DB: cast_audit_test_ci
+        options: >-
+          --health-cmd "pg_isready -U audit_ci -d cast_audit_test_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+        ports:
+          - 5432/tcp
+    defaults:
+      run:
+        working-directory: audit/cast_audit
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install .
+      - name: Run fixture and planner assertions
+        env:
+          PGPASSWORD: isolated_ci_only
+          CAST_AUDIT_TEST_DSN: host=127.0.0.1 port=${{ job.services.postgres.ports[5432] }} dbname=cast_audit_test_ci user=audit_ci
+        run: python -m unittest discover -s tests -v

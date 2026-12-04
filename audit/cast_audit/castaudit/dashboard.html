@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src __SCRIPT_HASH__; style-src __STYLE_HASH__; base-uri 'none'; form-action 'none'">
+<title>PostgreSQL Cast Audit</title>
+<style>
+:root{color-scheme:light;--bg:#f6f8fa;--surface:#fff;--text:#18232d;--muted:#50606c;--line:#d4dde2;--accent:#116957;--warn:#a33325}
+:root[data-theme=dark]{color-scheme:dark;--bg:#141a20;--surface:#1d252c;--text:#eaf0f2;--muted:#b1c0c7;--line:#414d55;--accent:#85d9bf;--warn:#ffae9e}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,sans-serif}
+header{background:var(--surface);border-bottom:1px solid var(--line)}
+.inner,main{width:min(96%,1440px);margin:auto}header .inner,.toolbar,.filters{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+header .inner{justify-content:space-between;padding:12px 0}h1{font-size:22px;margin:0}h2{font-size:18px;margin:12px 0}
+p{margin:6px 0;color:var(--muted)}main{padding:14px 0 36px}button,input,select{font:inherit;color:inherit;background:var(--surface);border:1px solid var(--line);border-radius:5px;padding:6px 9px;min-height:34px}
+button{cursor:pointer}button[aria-pressed=true]{color:var(--accent);border-color:var(--accent)}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(142px,1fr));margin:12px 0 18px;gap:8px}.metric{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:8px 12px}
+.metric strong{display:block;font-size:21px;color:var(--accent)}.toolbar,.filters{margin:8px 0}.filters label{display:grid;gap:2px;color:var(--muted);max-width:100%}
+.filters input{width:min(255px,78vw)}.filters select{max-width:min(260px,78vw)}.table-region{overflow:auto;background:var(--surface);border:1px solid var(--line)}table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}
+th button{border:0;padding:0;text-align:left;min-height:24px;font-weight:650}td[data-severity=high]{color:var(--warn);font-weight:650}details summary{cursor:pointer;color:var(--accent)}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);padding:8px;max-width:100%;tab-size:4}.pagination{display:flex;align-items:center;gap:10px;margin-top:10px}
+@media print{header .toolbar,.filters,nav,.pagination{display:none}body,header,.metric,.table-region{background:white;color:black}.table-region{overflow:visible}td,th{font-size:10px}}
+</style>
+</head>
+<body>
+<header><div class="inner"><div><h1>PostgreSQL Cast Audit</h1><p id="database"></p></div>
+<div class="toolbar"><button id="theme" type="button">Dark mode</button><button id="csv" type="button">CSV</button><button id="json" type="button">JSON</button><button id="print" type="button">Print</button></div></div></header>
+<main>
+<section id="metrics" class="summary" aria-label="Executive summary"></section>
+<nav class="toolbar" id="tabs" aria-label="Reports"></nav>
+<h2 id="title">Findings</h2>
+<div class="filters">
+<label>Search<input id="search" type="search"></label>
+<label>Schema<select id="schema"></select></label>
+<label>Object type<select id="kind"></select></label>
+<label>Severity<select id="severity"></select></label>
+<label>Finding type<select id="category"></select></label>
+</div>
+<p id="scope" role="status"></p>
+<div class="table-region" tabindex="0" role="region" aria-labelledby="title"><table><thead id="head"></thead><tbody id="body"></tbody></table></div>
+<div class="pagination"><button id="previous">Previous</button><span id="page"></span><button id="next">Next</button></div>
+</main>
+<script id="payload" type="application/json">__AUDIT_DATA__</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const report = JSON.parse($("payload").textContent);
+const tabs = [
+  ["findings","Findings",["finding","severity","schema","object","category","types","reason"]],
+  ["column_hotspots","Column hotspots",["schema","object","column","priority","mismatches","casts","affected_objects"]],
+  ["routine_hotspots","Routine hotspots",["schema","object","signature","priority","mismatches","casts"]],
+  ["indexes","Index inventory",["schema","object","name","position","expression","partial","usable"]],
+  ["inventory","Column inventory",["schema","object","column","declared","underlying","numeric_precision","numeric_scale"]],
+  ["routines","Routine inventory",["schema","object","kind","signature","language","return_type"]],
+  ["views","View dependencies",["schema","object","kind","dependencies"]],
+  ["types","User types",["schema","label","kind","relation","element","base"]]
+];
+const facets = ["schema","kind","severity","category"];
+const labels = {kind:"Object type",types:"Operand types"};
+const heading = s => labels[s] || s.replaceAll("_"," ").replace(/^./, c=>c.toUpperCase());
+function element(tag, content) {
+  const el = document.createElement(tag);
+  if (content !== undefined) el.textContent = content;
+  return el;
+}
+function value(row, key) {
+  if (key==="types") return row.operands.filter(Boolean).map(x=>x.declared_type===x.type ?
+    x.type : x.declared_type+" -> "+x.type).join(" / ");
+  const v = row[key];
+  return v == null ? "" : typeof v === "object" ? JSON.stringify(v) : v;
+}
+$("database").textContent = report.database.database + " | PostgreSQL " + Math.floor(report.database.version/10000) +
+  " | workload: " + report.workload_status;
+for (const [key,n] of Object.entries(report.summary)) {
+  const metric = element("div"); metric.className="metric";
+  metric.append(element("strong",n),element("span",heading(key))); $("metrics").append(metric);
+}
+let active=0, page=0, sort="", order=1, matching=[];
+const size=50;
+const tabButtons = tabs.map((tab,i)=>{
+  const b=element("button",tab[1]); b.onclick=()=>switchTo(i); $("tabs").append(b); return b;
+});
+function switchTo(index) {
+  active=index; sort=""; order=1; page=0;
+  const [key,title]=tabs[index]; $("title").textContent=title;
+  tabButtons.forEach((b,i)=>b.setAttribute("aria-pressed",String(i===index)));
+  for (const facet of facets) {
+    const el=$(facet), old=el.value;
+    const values=[...new Set(report[key].map(r=>r[facet]).filter(Boolean))].sort();
+    el.replaceChildren(new Option("All",""), ...values.map(v=>new Option(v,v)));
+    el.value=values.includes(old) ? old : "";
+    el.disabled=!values.length;
+  }
+  render();
+}
+function render() {
+  const [key,,columns]=tabs[active];
+  const search=$("search").value.trim().toLowerCase();
+  matching=report[key].filter(r=>facets.every(f=>!$(f).value || r[f]===$(f).value) &&
+    (!search || JSON.stringify(r).toLowerCase().includes(search)));
+  if(sort) matching.sort((a,b)=>{
+    const x=value(a,sort), y=value(b,sort);
+    if(sort==="severity") return order*(["informational","low","medium","high","critical"].indexOf(x)-
+      ["informational","low","medium","high","critical"].indexOf(y));
+    return order*(typeof x==="number" && typeof y==="number" ? x-y : String(x).localeCompare(String(y)));
+  });
+  const pages=Math.max(1,Math.ceil(matching.length/size)); page=Math.min(page,pages-1);
+  $("scope").textContent=matching.length+" matches";
+  $("page").textContent=(page+1)+" / "+pages;
+  $("previous").disabled=page===0; $("next").disabled=page+1===pages;
+  const header=element("tr");
+  for(const c of columns){
+    const th=element("th"); th.scope="col";
+    if(c===sort) th.setAttribute("aria-sort",order===1?"ascending":"descending");
+    const b=element("button",heading(c)); b.onclick=()=>{order=sort===c?-order:1;sort=c;page=0;render();}; th.append(b); header.append(th);
+  }
+  const detailsHeader=element("th","Details"); detailsHeader.scope="col"; header.append(detailsHeader);
+  $("head").replaceChildren(header); $("body").replaceChildren();
+  for(const row of matching.slice(page*size,(page+1)*size)){
+    const tr=element("tr");
+    for(const c of columns){
+      const td=element("td",value(row,c)); if(c==="severity") td.dataset.severity=row[c]; tr.append(td);
+    }
+    const td=element("td"), detail=element("details");
+    detail.append(element("summary","Inspect"));
+    if(row.recommendation) detail.append(element("p",row.severity_reason),element("p",row.recommendation));
+    if(row.source) detail.append(element("pre",row.source));
+    const rest=Object.fromEntries(Object.entries(row).filter(([k])=>!columns.includes(k)&&k!=="source"));
+    detail.append(element("pre",JSON.stringify(rest,null,2))); td.append(detail); tr.append(td); $("body").append(tr);
+  }
+}
+for(const id of ["search",...facets]) $(id).oninput=()=>{page=0;render();};
+$("previous").onclick=()=>{page--;render();}; $("next").onclick=()=>{page++;render();};
+$("theme").onclick=()=>{
+  const dark=document.documentElement.dataset.theme!=="dark";
+  document.documentElement.dataset.theme=dark?"dark":"light"; $("theme").textContent=dark?"Light mode":"Dark mode";
+};
+$("print").onclick=()=>window.print();
+function download(payload,type,name){
+  const a=element("a"), url=URL.createObjectURL(new Blob([payload],{type}));
+  a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
+}
+function csvCell(v){
+  let s=String(v ?? "");
+  if(/^[\s\uFEFF]*[=+@-]|^[\t\r\n]/u.test(s)) s="'"+s;
+  return '"'+s.replaceAll('"','""')+'"';
+}
+$("csv").onclick=()=>{
+  const fields=[...new Set(matching.flatMap(r=>Object.keys(r)))];
+  const lines=[fields.length ? fields.map(csvCell).join(",") : "no_rows",
+    ...matching.map(r=>fields.map(k=>csvCell(value(r,k))).join(","))];
+  download(lines.join("\r\n"),"text/csv;charset=utf-8",tabs[active][0]+".csv");
+};
+$("json").onclick=()=>download(JSON.stringify(matching,null,2),"application/json",tabs[active][0]+".json");
+switchTo(0);
+</script>
+</body>
+</html>
