@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aurora-oom-finder"
+version = "0.1.0"
+description = "Find and explain out-of-memory incidents in Aurora PostgreSQL logs (CLI + local upload UI)."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+aurora-oom-finder = "aurora_oom_finder.cli:main"
+
+[tool.setuptools]
+packages = ["aurora_oom_finder"]

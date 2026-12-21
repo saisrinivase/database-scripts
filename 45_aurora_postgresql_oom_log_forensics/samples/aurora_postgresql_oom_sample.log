@@ -1,0 +1,72 @@
+2024-03-12 09:00:02 UTC::@:[411]:LOG:  starting PostgreSQL 15.5 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 7.3.1 20180712 (Red Hat 7.3.1-17), 64-bit
+2024-03-12 09:00:02 UTC::@:[411]:LOG:  listening on IPv4 address "0.0.0.0", port 5432
+2024-03-12 09:00:03 UTC::@:[411]:LOG:  database system is ready to accept connections
+2024-03-12 09:05:10 UTC:10.20.1.44(53122):app_user@orders:[23145]:LOG:  connection authorized: user=app_user database=orders application_name=PostgreSQL JDBC Driver SSL enabled (protocol=TLSv1.2, cipher=ECDHE-RSA-AES256-GCM-SHA384, bits=256)
+2024-03-12 09:05:11 UTC:10.20.1.45(53140):app_user@orders:[23150]:LOG:  connection authorized: user=app_user database=orders application_name=PostgreSQL JDBC Driver SSL enabled (protocol=TLSv1.2, cipher=ECDHE-RSA-AES256-GCM-SHA384, bits=256)
+2024-03-12 09:05:12 UTC:10.20.1.46(53161):report_user@orders:[23161]:LOG:  connection authorized: user=report_user database=orders application_name=psql SSL enabled (protocol=TLSv1.2, cipher=ECDHE-RSA-AES256-GCM-SHA384, bits=256)
+2024-03-12 09:06:01 UTC:10.20.1.44(53122):app_user@orders:[23145]:LOG:  duration: 0.312 ms  parse <unnamed>: SELECT o.order_id, o.status FROM orders_p o WHERE o.tenant_id = $1 AND o.created_at >= $2 LIMIT 50
+2024-03-12 09:06:01 UTC:10.20.1.44(53122):app_user@orders:[23145]:LOG:  duration: 18.904 ms  bind <unnamed>: SELECT o.order_id, o.status FROM orders_p o WHERE o.tenant_id = $1 AND o.created_at >= $2 LIMIT 50
+2024-03-12 09:06:01 UTC:10.20.1.44(53122):app_user@orders:[23145]:DETAIL:  parameters: $1 = '4471', $2 = '2024-03-01 00:00:00'
+2024-03-12 09:06:01 UTC:10.20.1.44(53122):app_user@orders:[23145]:LOG:  duration: 3.221 ms  execute <unnamed>: SELECT o.order_id, o.status FROM orders_p o WHERE o.tenant_id = $1 AND o.created_at >= $2 LIMIT 50
+2024-03-12 09:06:01 UTC:10.20.1.44(53122):app_user@orders:[23145]:DETAIL:  parameters: $1 = '4471', $2 = '2024-03-01 00:00:00'
+2024-03-12 09:06:30 UTC:10.20.1.45(53140):app_user@orders:[23150]:LOG:  duration: 0.201 ms  parse S_1: UPDATE order_events SET processed = true WHERE event_id = $1
+2024-03-12 09:06:30 UTC:10.20.1.45(53140):app_user@orders:[23150]:LOG:  duration: 0.440 ms  bind S_1: UPDATE order_events SET processed = true WHERE event_id = $1
+2024-03-12 09:06:30 UTC:10.20.1.45(53140):app_user@orders:[23150]:LOG:  duration: 1.102 ms  execute S_1: UPDATE order_events SET processed = true WHERE event_id = $1
+2024-03-12 09:07:15 UTC:10.20.1.46(53161):report_user@orders:[23161]:LOG:  temporary file: path "base/pgsql_tmp/pgsql_tmp23161.0", size 734003200
+2024-03-12 09:07:15 UTC:10.20.1.46(53161):report_user@orders:[23161]:STATEMENT:  SELECT tenant_id, count(*) FROM order_events GROUP BY tenant_id ORDER BY 2 DESC
+2024-03-12 09:07:16 UTC:10.20.1.46(53161):report_user@orders:[23161]:LOG:  duration: 48211.552 ms  statement: SELECT tenant_id, count(*) FROM order_events GROUP BY tenant_id ORDER BY 2 DESC
+2024-03-12 09:08:40 UTC::@:[29011]:LOG:  automatic vacuum of table "orders.public.order_events": index scans: 1
+	pages: 0 removed, 182311 remain, 0 skipped due to pins, 0 skipped frozen
+	tuples: 1203311 removed, 48122011 remain, 0 are dead but not yet removable
+2024-03-12 09:09:58 UTC:10.20.1.44(53122):app_user@orders:[23145]:LOG:  duration: 0.455 ms  parse <unnamed>: SELECT o.order_id, o.status, l.sku, l.qty, p.title FROM orders_p o JOIN order_lines_p l ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id JOIN products p ON p.sku = l.sku WHERE o.tenant_id = $1 AND o.created_at >= $2 AND o.status = ANY($3)
+2024-03-12 09:10:03 UTC:10.20.1.45(53140):app_user@orders:[23150]:LOG:  duration: 0.198 ms  parse S_1: UPDATE order_events SET processed = true WHERE event_id = $1
+2024-03-12 09:10:03 UTC:10.20.1.45(53140):app_user@orders:[23150]:LOG:  duration: 0.389 ms  bind S_1: UPDATE order_events SET processed = true WHERE event_id = $1
+2024-03-12 09:10:03 UTC:10.20.1.45(53140):app_user@orders:[23150]:LOG:  duration: 0.977 ms  execute S_1: UPDATE order_events SET processed = true WHERE event_id = $1
+2024-03-12 09:10:41 UTC::@:[411]:LOG:  server process (PID 23145) was terminated by signal 9: Killed
+2024-03-12 09:10:41 UTC::@:[411]:DETAIL:  Failed process was running: SELECT o.order_id, o.status, l.sku, l.qty, p.title FROM orders_p o JOIN order_lines_p l ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id JOIN products p ON p.sku = l.sku WHERE o.tenant_id = $1 AND o.created_at >= $2 AND o.status = ANY($3)
+2024-03-12 09:10:41 UTC::@:[411]:LOG:  terminating any other active server processes
+2024-03-12 09:10:41 UTC:10.20.1.45(53140):app_user@orders:[23150]:WARNING:  terminating connection because of crash of another server process
+2024-03-12 09:10:41 UTC:10.20.1.45(53140):app_user@orders:[23150]:DETAIL:  The postmaster has commanded this server process to roll back the current transaction and exit, because another server process exited abnormally and possibly corrupted shared memory.
+2024-03-12 09:10:41 UTC:10.20.1.45(53140):app_user@orders:[23150]:HINT:  In a moment you should be able to reconnect to the database and repeat your command.
+2024-03-12 09:10:41 UTC:10.20.1.46(53161):report_user@orders:[23161]:WARNING:  terminating connection because of crash of another server process
+2024-03-12 09:10:41 UTC:10.20.1.46(53161):report_user@orders:[23161]:DETAIL:  The postmaster has commanded this server process to roll back the current transaction and exit, because another server process exited abnormally and possibly corrupted shared memory.
+2024-03-12 09:10:41 UTC:10.20.1.47(53190):app_user@orders:[23177]:WARNING:  terminating connection because of crash of another server process
+2024-03-12 09:10:41 UTC:10.20.1.47(53190):app_user@orders:[23177]:DETAIL:  The postmaster has commanded this server process to roll back the current transaction and exit, because another server process exited abnormally and possibly corrupted shared memory.
+2024-03-12 09:10:42 UTC::@:[411]:LOG:  all server processes terminated; reinitializing
+2024-03-12 09:10:43 UTC:10.20.1.48(53201):app_user@orders:[23310]:FATAL:  the database system is in recovery mode
+2024-03-12 09:10:43 UTC:10.20.1.48(53202):app_user@orders:[23311]:FATAL:  the database system is in recovery mode
+2024-03-12 09:10:43 UTC::@:[23301]:LOG:  database system was interrupted; last known up at 2024-03-12 09:09:12 UTC
+2024-03-12 09:10:44 UTC::@:[23301]:LOG:  database system was not properly shut down; automatic recovery in progress
+2024-03-12 09:10:44 UTC::@:[23301]:LOG:  redo starts at 2F/A3C0A1B8
+2024-03-12 09:11:09 UTC::@:[23301]:LOG:  redo done at 2F/B1E0F0A0 system usage: CPU: user: 3.12 s, system: 1.04 s, elapsed: 25.11 s
+2024-03-12 09:11:12 UTC::@:[411]:LOG:  database system is ready to accept connections
+2024-03-12 09:12:00 UTC:10.20.1.44(53320):app_user@orders:[23402]:LOG:  connection authorized: user=app_user database=orders application_name=PostgreSQL JDBC Driver SSL enabled (protocol=TLSv1.2, cipher=ECDHE-RSA-AES256-GCM-SHA384, bits=256)
+2024-03-12 09:12:00 UTC:10.20.1.45(53321):app_user@orders:[23403]:LOG:  connection authorized: user=app_user database=orders application_name=PostgreSQL JDBC Driver SSL enabled (protocol=TLSv1.2, cipher=ECDHE-RSA-AES256-GCM-SHA384, bits=256)
+2024-03-12 11:40:12 UTC:10.20.1.60(41022):etl_user@orders:[28810]:LOG:  connection authorized: user=etl_user database=orders application_name=kettle SSL enabled (protocol=TLSv1.2, cipher=ECDHE-RSA-AES256-GCM-SHA384, bits=256)
+2024-03-12 11:41:02 UTC:10.20.1.60(41022):etl_user@orders:[28810]:LOG:  duration: 0.611 ms  parse <unnamed>: SELECT * FROM order_events_p WHERE tenant_id IN ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) AND event_ts BETWEEN $21 AND $22
+TopMemoryContext: 4278920 total in 29 blocks; 213024 free (44 chunks); 4065896 used
+  TopTransactionContext: 8192 total in 1 blocks; 7720 free (1 chunks); 472 used
+  MessageContext: 3758096384 total in 462 blocks; 18822560 free (7 chunks); 3739273824 used
+    PlannerInfo: 268435456 total in 42 blocks; 1234 free (3 chunks); 268434222 used
+  Operator class cache: 8192 total in 1 blocks; 552 free (0 chunks); 7640 used
+  smgr relation table: 32768 total in 3 blocks; 16832 free (8 chunks); 15936 used
+  TransactionAbortContext: 32768 total in 1 blocks; 32504 free (0 chunks); 264 used
+  Portal hash: 8192 total in 1 blocks; 552 free (0 chunks); 7640 used
+  TopPortalContext: 8192 total in 1 blocks; 7656 free (0 chunks); 536 used
+  Relcache by OID: 16384 total in 2 blocks; 3512 free (2 chunks); 12872 used
+  CacheMemoryContext: 1048576 total in 8 blocks; 192424 free (1 chunks); 856152 used
+    index info: 2048 total in 2 blocks; 904 free (1 chunks); 1144 used: order_events_p_2024_03_pkey
+    index info: 2048 total in 2 blocks; 904 free (1 chunks); 1144 used: order_events_p_2024_02_pkey
+    index info: 2048 total in 2 blocks; 904 free (1 chunks); 1144 used: order_events_p_2024_01_pkey
+    87 more child contexts containing 178176 total in 174 blocks; 78648 free (87 chunks); 99528 used
+  WAL record construction: 49768 total in 2 blocks; 6360 free (0 chunks); 43408 used
+  PrivateRefCount: 8192 total in 1 blocks; 2616 free (0 chunks); 5576 used
+  MdSmgr: 8192 total in 1 blocks; 7912 free (0 chunks); 280 used
+  LOCALLOCK hash: 16384 total in 2 blocks; 4592 free (2 chunks); 11792 used
+  Timezones: 104120 total in 2 blocks; 2616 free (0 chunks); 101504 used
+  ErrorContext: 8192 total in 1 blocks; 7928 free (3 chunks); 264 used
+Grand total: 4031964856 bytes in 568 blocks; 19215464 free (158 chunks); 4012749392 used
+2024-03-12 11:41:09 UTC:10.20.1.60(41022):etl_user@orders:[28810]:ERROR:  out of memory
+2024-03-12 11:41:09 UTC:10.20.1.60(41022):etl_user@orders:[28810]:DETAIL:  Failed on request of size 16777216 in memory context "MessageContext".
+2024-03-12 11:41:09 UTC:10.20.1.60(41022):etl_user@orders:[28810]:STATEMENT:  SELECT * FROM order_events_p WHERE tenant_id IN ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) AND event_ts BETWEEN $21 AND $22
+2024-03-12 11:41:30 UTC:10.20.1.60(41022):etl_user@orders:[28810]:LOG:  disconnection: session time: 0:01:18.201 user=etl_user database=orders host=10.20.1.60 port=41022
