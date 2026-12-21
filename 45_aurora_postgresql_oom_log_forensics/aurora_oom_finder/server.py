@@ -7,6 +7,8 @@ nothing is written to disk.
 from __future__ import annotations
 
 import json
+import socket
+import threading
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,7 +34,7 @@ button{background:#ff9900;border:0;padding:10px 18px;border-radius:6px;font-weig
 <label>Output</label>
 <select name='format'><option value='html'>HTML report</option><option value='text'>Plain text</option><option value='json'>JSON</option></select>
 <br><button type='submit'>Analyse</button></form>
-<p class='muted'>CLI equivalent: <code>curl -F logs=@postgresql.log.2024-03-12-09 -F format=json http://127.0.0.1:8080/analyze</code></p>
+<p class='muted'>CLI equivalent: <code>curl -F logs=@postgresql.log.2024-03-12-09 -F format=json http://localhost:8080/analyze</code></p>
 </div></main></body></html>"""
 
 
@@ -111,13 +113,34 @@ def parse_multipart(content_type: str, body: bytes) -> tuple[list[tuple[str, byt
     return files, fields
 
 
+class _IPv6Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
 def serve(host: str = "127.0.0.1", port: int = 8080, max_upload_mb: int = 512) -> None:
     Handler.max_upload_bytes = max_upload_mb * 1024 * 1024
-    server = ThreadingHTTPServer((host, port), Handler)
-    print(f"aurora-oom-finder listening on http://{host}:{server.server_address[1]}/  (Ctrl+C to stop)")
+    servers: list[ThreadingHTTPServer] = []
+    if host in ("127.0.0.1", "localhost"):
+        # Browsers resolve "localhost" to ::1 or 127.0.0.1 depending on the OS, and corporate
+        # proxies often bypass only one of the two spellings, so listen on both loopbacks.
+        servers.append(ThreadingHTTPServer(("127.0.0.1", port), Handler))
+        try:
+            servers.append(_IPv6Server(("::1", servers[0].server_address[1]), Handler))
+        except OSError:
+            pass
+    else:
+        servers.append(ThreadingHTTPServer((host, port), Handler))
+    bound_port = servers[0].server_address[1]
+    shown_host = "localhost" if host in ("127.0.0.1", "localhost") else host
+    print(f"aurora-oom-finder listening on http://{shown_host}:{bound_port}/  (Ctrl+C to stop)")
+    threads = [threading.Thread(target=server.serve_forever, daemon=True) for server in servers[1:]]
+    for thread in threads:
+        thread.start()
     try:
-        server.serve_forever()
+        servers[0].serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
+        for server in servers:
+            server.shutdown() if server is not servers[0] else None
+            server.server_close()

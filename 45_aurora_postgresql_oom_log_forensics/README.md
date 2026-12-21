@@ -70,9 +70,10 @@ python -m aurora_oom_finder analyze samples\aurora_postgresql_oom_sample.log --i
 python -m aurora_oom_finder analyze C:\logs\writer\ --format html --output oom-report.html
 python -m aurora_oom_finder analyze cw-export.json --format json --fail-on-incident   # exit 2 when something is found
 
-# Browser upload (127.0.0.1 only unless --host is given; uploads stay in memory)
+# Browser upload (loopback only unless --host is given; uploads stay in memory)
 python -m aurora_oom_finder serve --port 8080
-curl -F logs=@postgresql.log.2024-03-12-09.gz -F instance=prod-writer -F format=json http://127.0.0.1:8080/analyze
+# then open http://localhost:8080  (keep the terminal open; Ctrl+C stops the server)
+curl -F logs=@postgresql.log.2024-03-12-09.gz -F instance=prod-writer -F format=json http://localhost:8080/analyze
 
 # Optional install
 python -m pip install .
@@ -80,6 +81,8 @@ aurora-oom-finder analyze ...
 ```
 
 Options: `--lookback-minutes` (default 10), `--incident-gap-seconds` (default 120), `--format text|json|html`.
+
+If the browser says "connection refused", the `serve` command is not running: start it in a terminal and leave that window open. On corporate laptops use `http://localhost:8080` rather than `http://127.0.0.1:8080`; proxy bypass lists frequently cover one spelling and not the other.
 
 ## Reading the result
 
