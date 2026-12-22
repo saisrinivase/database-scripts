@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 
 
 def render_json(result: dict) -> str:
@@ -37,6 +38,10 @@ def render_text(result: dict) -> str:
         out.append(f"Engine versions : {', '.join(inp['postgres_versions'])}")
     out.append(f"Result          : {summary['headline']}")
     out.append("")
+    for failure in result.get("bind_failures", []):
+        out.append(f"Bind failure · PID {failure['pid']} · {failure['where']}: {failure['message']}")
+        out.append(f"Next step: {failure['next_action']}")
+        out.append(failure["statement"] or "SQL not captured")
     for incident in result["incidents"]:
         out.append("-" * 72)
         out.append(f"Incident #{incident['id']}  [{incident['severity'].upper()} / confidence {incident['confidence']}]  {incident['kind_label']}")
@@ -54,7 +59,10 @@ def render_text(result: dict) -> str:
             out.append(f"      {step['at']}  {step['phase']:<9} {('%.1f ms' % step['ms']) if step.get('ms') is not None else '(start)':>12}  {step['query']}")
         if victim.get("statement"):
             out.append(f"    Statement ({victim['statement_source']}):")
-            out.append(f"      {victim['statement'][:1200]}")
+            out.append(f"      {victim['statement']}")
+        if not victim.get("statement"):
+            out.append("    SQL query: not captured in supplied logs.")
+        out.append(f"    SQL evidence: {victim.get('statement_status', 'unknown')} — {victim.get('statement_note', '')}")
         if victim.get("request_size_bytes"):
             out.append(f"    Failed allocation: {_human(victim['request_size_bytes'])} in {victim.get('allocation_context') or 'unknown context'}")
         memory = incident.get("memory")
@@ -84,7 +92,15 @@ def render_text(result: dict) -> str:
             out.append("    Largest temp files:")
             for temp in pressure["top_temp_files"][:3]:
                 out.append(f"      {_human(temp['size']):>10}  PID {temp['pid']}  {temp['query']}")
-        out.append("  Probable causes (ranked)")
+        attribution = incident.get("query_attribution", {})
+        out.append("  Query attribution")
+        out.append("    " + attribution.get("summary", ""))
+        for query in attribution.get("queries", []):
+            out.append(f"    PID {query['pid']} [{query['association']}] session={query['session_id'] or 'not captured'}")
+            for observation in query["observations"]:
+                out.append(f"      {observation['at']} {observation['where']}: {observation['detail']}")
+            out.append(query["statement"])
+        out.append("  Evidence and hypotheses (not proven root causes)")
         for cause in incident["causes"]:
             out.append(f"    {cause['rank']}. [{cause['confidence']}] {cause['label']}")
             out.append(f"       {cause['evidence']}")
@@ -106,21 +122,22 @@ def render_text(result: dict) -> str:
 
 
 _CSS = """
-body{font-family:Segoe UI,Helvetica,Arial,sans-serif;margin:0;background:#f5f6f8;color:#1f2933}
+*{box-sizing:border-box}html{width:100%}body{font-family:Segoe UI,Helvetica,Arial,sans-serif;margin:0;background:#f5f6f8;color:#1f2933}
 header{background:#232f3e;color:#fff;padding:18px 28px}header h1{margin:0;font-size:20px}header p{margin:4px 0 0;color:#cfd8e3;font-size:13px}
-main{padding:20px 28px;max-width:1280px}
+main{padding:20px 28px;width:100%;margin:0 auto;min-width:0}header,.card{overflow-wrap:anywhere}.card>*{min-width:0;max-width:100%}
 .card{background:#fff;border:1px solid #e0e4ea;border-radius:8px;padding:16px 20px;margin-bottom:18px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
 .badge{display:inline-block;padding:2px 9px;border-radius:12px;font-size:12px;font-weight:600;margin-right:6px;color:#fff}
 .critical{background:#b42318}.high{background:#d9480f}.medium{background:#b7791f}.low{background:#2f6f4e}.none{background:#5b6770}
-.kv{display:grid;grid-template-columns:190px 1fr;gap:4px 12px;font-size:14px}.kv dt{color:#5b6770}.kv dd{margin:0}
-table{border-collapse:collapse;width:100%;font-size:13px;margin-top:8px}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #eef1f5;vertical-align:top}th{background:#f0f3f7}
-pre{background:#0f172a;color:#e2e8f0;padding:10px 12px;border-radius:6px;overflow:auto;font-size:12px;white-space:pre-wrap}
+.kv{display:grid;grid-template-columns:190px minmax(0,1fr);gap:4px 12px;font-size:14px}.kv dt{color:#5b6770}.kv dd{margin:0;min-width:0;overflow-wrap:anywhere}
+table{border-collapse:collapse;width:100%;table-layout:fixed;font-size:13px;margin-top:8px}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #eef1f5;vertical-align:top}th{background:#f0f3f7}
+pre{background:#0f172a;color:#e2e8f0;padding:10px 12px;border-radius:6px;overflow:auto;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal;max-height:32rem;line-height:1.6}.sql-status{padding:8px 0}.table-wrap{max-width:100%;overflow-x:auto;margin:8px 0}.table-wrap:focus-visible{outline:2px solid #0b7285;outline-offset:2px}details summary{cursor:pointer;font-weight:600;padding:8px 0}
 h2{font-size:17px;margin:0 0 10px}h3{font-size:14px;margin:16px 0 6px;color:#374151;text-transform:uppercase;letter-spacing:.04em}
 .cause{border-left:4px solid #232f3e;padding:6px 12px;margin:6px 0;background:#f8fafc}.rec{border-left:4px solid #0b7285;padding:6px 12px;margin:6px 0;background:#f3fbfc}
 .p1{border-left-color:#b42318}.p2{border-left-color:#d9480f}.p3{border-left-color:#5b6770}
 .muted{color:#5b6770;font-size:13px}.phase{font-weight:600}
-td{word-break:break-word}
-@media (max-width:700px){.kv{grid-template-columns:1fr}.kv dt{margin-top:6px;font-size:12px;text-transform:uppercase}main{padding:12px}}
+td{overflow-wrap:anywhere}.query-evidence th:nth-child(1){width:12%}.query-evidence th:nth-child(2){width:16%}.query-evidence th:nth-child(3){width:32%}.query-evidence th:nth-child(4){width:40%}
+@media (max-width:700px){.kv{grid-template-columns:1fr}.kv dt{margin-top:6px;font-size:12px;text-transform:uppercase}main{padding:12px}header{padding:16px}.card{padding:14px}.table-wrap table{min-width:640px}}
+@media print{pre{max-height:none;overflow:visible}.table-wrap{overflow:visible}main{padding:0}.card{box-shadow:none}}
 """
 
 
@@ -130,18 +147,44 @@ def _e(value) -> str:
 
 def render_html(result: dict) -> str:
     inp, summary = result["input"], result["summary"]
-    parts = [f"<!doctype html><html><head><meta charset='utf-8'><title>Aurora PostgreSQL OOM forensics</title><style>{_CSS}</style></head><body>"]
+    parts = [f"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Aurora PostgreSQL OOM forensics</title><style>{_CSS}</style></head><body>"]
     parts.append(f"<header><h1>Aurora PostgreSQL OOM log forensics</h1><p>{_e(inp.get('instance') or 'instance not named in logs')} &middot; "
                  f"{len(inp['sources'])} source(s) &middot; {inp['records']} records &middot; {_e(inp.get('first_timestamp'))} &rarr; {_e(inp.get('last_timestamp'))}</p></header><main>")
     parts.append(f"<div class='card'><h2><span class='badge {summary['worst_severity']}'>{_e(summary['worst_severity'])}</span>{_e(summary['headline'])}</h2>")
     if inp.get("postgres_versions"):
         parts.append(f"<p class='muted'>Engine versions seen: {_e(', '.join(inp['postgres_versions']))}</p>")
-    parts.append("<table><tr><th>Source</th><th>Format</th></tr>" + "".join(f"<tr><td>{_e(s['name'])}</td><td>{_e(s['kind'])}</td></tr>" for s in inp["sources"]) + "</table></div>")
+    parts.append("<table><tr><th>Source</th><th>Format</th></tr>" + "".join(f"<tr><td>{_e(s['name'])}</td><td>{_e(s['kind'])}</td></tr>" for s in inp["sources"]) + "</table></details></div>")
+
+    if result.get("bind_failures"):
+        parts.append("<div class='card'><h2>Explicit Bind failures</h2>")
+        for failure in result["bind_failures"]:
+            parts.append(f"<h3>PID {_e(failure['pid'])} · {_e(failure['at'])}</h3><p><b>{_e(failure['message'])}</b><br>{_e(failure['where'])}</p><p>{_e(failure['conclusion'])}</p><p><b>Next step:</b> {_e(failure['next_action'])}</p>")
+            if failure["statement"]:
+                parts.append(f"<details><summary>SQL · {_e(failure['statement_association'])}</summary><pre>{_e(failure['statement'])}</pre><p>{_e(failure['statement_source'])}</p></details>")
+            else:
+                parts.append("<p class='muted'>SQL not captured. Supply an error STATEMENT field or the matching named Parse record with a session ID.</p>")
+        parts.append("</div>")
 
     for incident in result["incidents"]:
         victim, phase = incident["victim"], (incident["victim"].get("phase_at_death") or {})
         parts.append(f"<div class='card'><h2><span class='badge {incident['severity']}'>{_e(incident['severity'])}</span>Incident #{incident['id']} &mdash; {_e(incident['kind_label'])} "
                      f"<span class='muted'>(confidence {_e(incident['confidence'])})</span></h2><p>{_e(incident['headline'])}</p>")
+        if incident.get("stream"):
+            parts.append(f"<p class='muted'>Log stream: {_e(incident['stream'])}</p>")
+        conclusion = incident.get("conclusion", {})
+        parts.append(f"<h3>Conclusion</h3><p><b>{_e(conclusion.get('finding', ''))}</b><br>{_e(conclusion.get('evidence', ''))}</p><p><b>Next step:</b> {_e(conclusion.get('next_action', ''))}</p>")
+        attribution = incident.get("query_attribution", {})
+        parts.append(f"<h3>Query attribution</h3><p>{_e(attribution.get('summary', ''))}</p>")
+        parts.append("<details><summary>Query evidence and investigation details</summary>")
+        if attribution.get("queries"):
+            parts.append("<table class='query-evidence'><thead><tr><th>Process / session</th><th>Association</th><th>Observed evidence</th><th>Full SQL</th></tr></thead><tbody>")
+            for query in attribution["queries"]:
+                observations = "<br>".join(f"{_e(o['at'])} · {_e(o['where'])}<br>{_e(o['detail'])}" for o in query["observations"])
+                parts.append(f"<tr><td>PID {_e(query['pid'])}<br>{_e(query['session_id'] or 'Session ID not captured')}</td><td>{_e(query['association'].replace('_', ' '))}<br><span class='muted'>Restart causality not proven</span></td><td>{observations}</td><td><details><summary>SQL ({len(query['statement']):,} characters)</summary><pre>{_e(query['statement'])}</pre></details></td></tr>")
+            parts.append("</tbody></table>")
+        if attribution.get("historical_queries_omitted"):
+            parts.append(f"<p class='muted'>{attribution['historical_queries_omitted']} earlier queries omitted; all directly linked failure SQL is retained.</p>")
+        parts.append("<details><summary>Evidence needed to establish a culprit</summary><ul>" + "".join(f"<li>{_e(item)}</li>" for item in attribution.get("missing_evidence", [])) + "</ul></details>")
         parts.append("<h3>Victim</h3><dl class='kv'>")
         parts.append(f"<dt>Process</dt><dd>PID {_e(victim.get('pid'))} {_e(victim.get('process_type'))}" + (f" (parallel leader PID {_e(victim['leader_pid'])})" if victim.get("leader_pid") else "") + "</dd>")
         parts.append(f"<dt>Session</dt><dd>{_e(victim.get('user') or '?')}@{_e(victim.get('database') or '?')} from {_e(victim.get('client') or '?')}</dd>")
@@ -153,8 +196,13 @@ def render_html(result: dict) -> str:
         if phase.get("recent_phases"):
             parts.append("<table><tr><th>At</th><th>Step</th><th>Duration</th><th>Statement</th></tr>" + "".join(
                 f"<tr><td>{_e(s['at'])}</td><td>{_e(s['phase'])}</td><td>{('%.1f ms' % s['ms']) if s.get('ms') is not None else '(start)'}</td><td>{_e(s['query'])}</td></tr>" for s in phase["recent_phases"]) + "</table>")
+        parts.append(f"<h3>SQL query text</h3><p class='sql-status'><b>{_e(victim.get('statement_status', 'unknown').replace('_', ' ').title())}</b> &middot; {_e(victim.get('statement_note', ''))}</p>")
+        if victim.get("statement_truncated"):
+            parts.append(f"<p class='muted'>SQL truncated explicitly: showing 1,000,000 of {victim['statement_original_characters']:,} characters. The input log is unchanged.</p>")
         if victim.get("statement"):
-            parts.append(f"<p class='muted'>Statement ({_e(victim['statement_source'])})</p><pre>{_e(victim['statement'][:4000])}</pre>")
+            parts.append(f"<p class='muted'>Source: {_e(victim['statement_source'])}. {len(victim['statement']):,} characters preserved from the supplied log.</p><details open><summary>Full captured SQL</summary><pre class='sql-query'>{_e(victim['statement'])}</pre></details>")
+        else:
+            parts.append("<p class='muted'>No query text was available for this process. Upload the original error and adjacent STATEMENT / DETAIL records. A background process may have no SQL statement.</p>")
 
         memory = incident.get("memory")
         if memory:
@@ -181,13 +229,13 @@ def render_html(result: dict) -> str:
             parts.append("<p class='muted'>Largest temp files</p><table><tr><th>Size</th><th>PID</th><th>Statement</th></tr>" + "".join(
                 f"<tr><td>{_e(_human(t['size']))}</td><td>{t['pid']}</td><td>{_e(t['query'])}</td></tr>" for t in pressure["top_temp_files"][:3]) + "</table>")
 
-        parts.append("<h3>Probable causes</h3>" + "".join(f"<div class='cause'><b>{c['rank']}. {_e(c['label'])}</b> <span class='muted'>[{_e(c['confidence'])}]</span><br>{_e(c['evidence'])}</div>" for c in incident["causes"]))
+        parts.append("<h3>Evidence and hypotheses — root cause not proven</h3>" + "".join(f"<div class='cause'><b>{c['rank']}. {_e(c['label'])}</b> <span class='muted'>[{_e(c['confidence'])}]</span><br>{_e(c['evidence'])}</div>" for c in incident["causes"]))
         parts.append("<h3>Recommendations</h3>" + "".join(f"<div class='rec {r['priority'].lower()}'><b>{_e(r['priority'])} {_e(r['title'])}</b><br>{_e(r['detail'])}</div>" for r in incident["recommendations"]))
         parts.append("<h3>Evidence lines</h3><table><tr><th>At</th><th>Where</th><th>Level</th><th>Message</th></tr>" + "".join(
             f"<tr><td>{_e(p['at'])}</td><td>{_e(p['where'])}</td><td>{_e(p['level'])}</td><td>{_e(p['message'])}" + (f"<br><span class='muted'>DETAIL: {_e(p['detail'])}</span>" if p.get("detail") else "") + "</td></tr>"
-            for p in incident["primaries"][:12]) + "</table></div>")
+            for p in incident["primaries"][:12]) + "</table></details></div>")
 
     if result.get("notes"):
         parts.append("<div class='card'><h2>Notes</h2><ul>" + "".join(f"<li>{_e(note)}</li>" for note in result["notes"]) + "</ul></div>")
     parts.append("</main></body></html>")
-    return "".join(parts)
+    return re.sub(r"<table(?: [^>]*)?>", lambda m: "<div class='table-wrap' tabindex='0' role='region' aria-label='Scrollable evidence table'>" + m.group(), "".join(parts)).replace("</table>", "</table></div>")

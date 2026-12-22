@@ -13,7 +13,7 @@ def recommend(incident: dict, engine_hint: str) -> list[dict]:
     memory = incident.get("memory") or {}
     pressure = incident["pressure"]
     phase = victim.get("phase_at_death", {}).get("phase", "unknown")
-    bind_phase = phase.startswith("bind") or phase.startswith("parse or bind")
+    bind_phase = False  # Protocol completion logs alone do not prove a planning failure.
     dominant = memory.get("dominant_category")
     recs: list[dict] = []
 
@@ -25,17 +25,16 @@ def recommend(incident: dict, engine_hint: str) -> list[dict]:
 
     if bind_phase or dominant == "planning":
         recs.append(_rec(
-            "P1", "Treat this as a planning problem, not an execution problem",
-            "The backend died while planning at Bind. Reproduce with the actual bound values: "
+            "P1", "Test the planner-memory hypothesis in an isolated environment",
+            "The dump suggests planner-associated memory, but does not establish the exact failure phase. Reproduce only on a disposable system with representative values and a memory budget: "
             "EXPLAIN (SUMMARY ON) <statement> and compare Planning Time under SET plan_cache_mode = force_custom_plan vs force_generic_plan. "
             "Count partitions the statement can touch (SELECT count(*) FROM pg_inherits WHERE inhparent = '<table>'::regclass); a generic plan carries "
             "every partition and planning memory grows with partitions x joins. Watch it live with SELECT * FROM aurora_stat_memctx_usage() WHERE pid = <pid> "
             "and look for MessageContext / CachedPlan growth."))
         recs.append(_rec(
-            "P1", "Stop server-side prepared statements from switching to generic plans",
+            "P1", "Compare custom and generic plans before changing prepared-statement settings",
             "pgJDBC promotes to a server-side prepared statement after prepareThreshold=5 executions and PostgreSQL may then choose a generic plan "
-            "(no partition pruning at plan time, full plan tree cached per session). Set plan_cache_mode = 'force_custom_plan' for the application role "
-            "(ALTER ROLE <role> SET plan_cache_mode = 'force_custom_plan') or set prepareThreshold=0 / npgsql 'Max Auto Prepare=0' on the driver, then re-measure."))
+            "depending on plan cost and parameter sensitivity. In an isolated session compare plan_cache_mode=force_custom_plan with force_generic_plan; measure memory, planning time and result equivalence. Do not apply role-wide changes from this log alone; restore the baseline after the test."))
         recs.append(_rec(
             "P2", "Shrink the planner search space for the offending statement",
             "Lower the number of joined relations the planner enumerates (from_collapse_limit / join_collapse_limit at session level), replace giant IN (...) "
@@ -46,7 +45,7 @@ def recommend(incident: dict, engine_hint: str) -> list[dict]:
                 "P2", "Cut the size of bind parameter payloads",
                 "Parameter text is copied into MessageContext at Bind. Stream large jsonb/bytea/text values through smaller batches or COPY instead of multi-megabyte parameters."))
 
-    if kind == "kernel_oom_kill" or kind == "rds_event":
+    if kind == "rds_event" or (kind == "process_sigkill" and incident.get("oom_corroborated")):
         recs.append(_rec(
             "P1", "Make sure Aurora memory management is active so the next spike fails one statement instead of the whole writer",
             "On Aurora PostgreSQL 12.17 / 13.13 / 14.10 / 15.5 and later rds.enable_memory_management defaults to on and cancels the allocating transaction "
@@ -68,14 +67,14 @@ def recommend(incident: dict, engine_hint: str) -> list[dict]:
     if dominant == "hash_join_aggregate" or (pressure.get("temp_bytes", 0) >= 1 << 30):
         recs.append(_rec(
             "P1", "Fix the row estimates behind the hash/sort nodes, then right-size work_mem",
-            "A hash build side that is 10x bigger than estimated ignores work_mem until PG13+ spills it. Run ANALYZE with a higher default_statistics_target on the "
+            "The dump or spill volume suggests reviewing hash/sort memory, but does not prove bad estimates. On an isolated system inspect an actual plan before testing statistics changes on the "
             "join/aggregate columns, add extended statistics for correlated predicates, and cap per-query memory with work_mem x hash_mem_multiplier x "
             "(max_parallel_workers_per_gather + 1) per node. Set work_mem per role or per statement rather than cluster-wide."))
 
     if victim.get("leader_pid") or kind == "dynamic_shared_memory":
         recs.append(_rec(
             "P2", "Limit parallel workers for memory-heavy statements",
-            "Every parallel worker gets its own work_mem per node and its own DSM segment. Lower max_parallel_workers_per_gather for the role or add "
+            "Parallel workers can increase per-node memory while sharing some dynamic shared-memory structures. Lower max_parallel_workers_per_gather for the role or add "
             "ALTER TABLE ... SET (parallel_workers = 0) on the hot table, then re-check planning cost."))
 
     if dominant == "transaction_triggers":
@@ -109,17 +108,21 @@ def recommend(incident: dict, engine_hint: str) -> list[dict]:
             f"{pressure.get('connections_authorized')} new connections in the window. Each backend costs several MB before it runs anything. Use RDS Proxy or PgBouncer "
             "in transaction mode, size application pools to CPU count x 2-4, and lower max_connections so the host cannot be over-subscribed."))
 
+    if dominant == "protocol":
+        recs.append(_rec("P2", "Investigate protocol memory without assuming a planner failure",
+            "MessageContext can hold protocol messages and parse/bind inputs. Inspect captured SQL and parameter sizes, then compare planning and execution memory on an isolated system. A context name alone cannot identify the root cause."))
+
     if kind == "backend_oom" and not bind_phase:
         recs.append(_rec(
             "P2", "Catch the next occurrence with a memory dump",
-            "The ERROR already carries the memory-context dump above; if it is missing, set log_min_error_statement = error and keep log_destination = stderr so the "
+            "If the dump is missing, log_min_error_statement=error can capture the failing SQL but does not guarantee a memory dump. Keep appropriate error verbosity and collect the original stderr stream so any "
             "stderr dump lands in postgresql.log. Use aurora_stat_memctx_usage() during a re-run to see which context grows."))
 
     if not pressure.get("full_phase_logging"):
         recs.append(_rec(
             "P3", "Capture protocol phases for the next incident",
             "Temporarily set log_min_duration_statement = 0 (or log_statement = 'all' with log_duration) on a test cluster or for the suspect role. The tool then "
-            "reports whether a victim died in parse, bind or execute and how long each step took."))
+            "shows observed completed steps and candidate phases; missing completion records cannot prove which step was active at failure. Error logs and query text may contain sensitive values."))
 
     order = {"P1": 0, "P2": 1, "P3": 2}
     seen: set[str] = set()

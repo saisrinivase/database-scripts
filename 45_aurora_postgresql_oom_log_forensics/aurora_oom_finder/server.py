@@ -18,13 +18,13 @@ from .analyzer import analyze
 from .parser import sources_from_bytes
 from .report import render_html, render_json, render_text
 
-FORM = """<!doctype html><html><head><meta charset='utf-8'><title>Aurora PostgreSQL OOM finder</title>
-<style>body{font-family:Segoe UI,Helvetica,Arial,sans-serif;background:#f5f6f8;margin:0;color:#1f2933}
-header{background:#232f3e;color:#fff;padding:18px 28px}h1{margin:0;font-size:20px}main{padding:24px 28px;max-width:860px}
+FORM = """<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Aurora PostgreSQL OOM finder</title>
+<style>*{box-sizing:border-box}body{font-family:Segoe UI,Helvetica,Arial,sans-serif;background:#f5f6f8;margin:0;color:#1f2933}
+header{background:#232f3e;color:#fff;padding:18px 28px}h1{margin:0;font-size:20px}main{padding:24px 28px;max-width:100%;width:100%;margin:auto}
 .card{background:#fff;border:1px solid #e0e4ea;border-radius:8px;padding:20px}label{display:block;margin:12px 0 4px;font-weight:600}
-input[type=text],input[type=number]{padding:6px 8px;width:260px}input[type=file]{padding:6px 0}
+input[type=text],input[type=number]{padding:6px 8px;width:100%;max-width:360px}input[type=file]{padding:6px 0;max-width:100%}
 button{background:#ff9900;border:0;padding:10px 18px;border-radius:6px;font-weight:700;cursor:pointer;margin-top:16px}
-.muted{color:#5b6770;font-size:13px}code{background:#eef1f5;padding:1px 4px;border-radius:3px}</style></head><body>
+.muted{color:#5b6770;font-size:13px}code{background:#eef1f5;padding:1px 4px;border-radius:3px}@media(max-width:700px){main{padding:12px}header{padding:16px}.card{padding:14px}code{overflow-wrap:anywhere}}</style></head><body>
 <header><h1>Aurora PostgreSQL OOM log forensics</h1></header><main><div class='card'>
 <form method='post' action='/analyze' enctype='multipart/form-data'>
 <label>Log files</label><input type='file' name='logs' multiple required>

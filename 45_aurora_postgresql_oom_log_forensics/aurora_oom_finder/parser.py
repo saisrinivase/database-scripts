@@ -101,6 +101,9 @@ class LogRecord:
     backend_type: str = ""
     application: str = ""
     stream: str = ""
+    session_id: str = ""
+    query_id: str = ""
+    leader_pid: int | None = None
 
     @property
     def where(self) -> str:
@@ -151,6 +154,9 @@ def parse_text_lines(lines, source: str, fallback_ts: datetime | None = None,
     current: LogRecord | None = None
     current_field = "message"
     for index, raw in enumerate(lines, start=1 + line_offset):
+        stream = ""
+        if isinstance(raw, tuple):
+            raw, fallback_ts, stream = raw
         line = CLOUDWATCH_EXPORT_PREFIX.sub("", raw.rstrip("\r\n"))
         if not line.strip():
             continue
@@ -170,7 +176,7 @@ def parse_text_lines(lines, source: str, fallback_ts: datetime | None = None,
             current = LogRecord(
                 ts=ts, pid=_int(groups.get("pid")), level=level, message=groups["msg"], source=source,
                 line_no=index, user=groups.get("user") or "", db=groups.get("db") or "",
-                host=groups.get("host") or "", sqlstate=groups.get("sqlstate") or "",
+                host=groups.get("host") or "", sqlstate=groups.get("sqlstate") or "", stream=stream,
             )
             current_field = "message"
             continue
@@ -179,6 +185,7 @@ def parse_text_lines(lines, source: str, fallback_ts: datetime | None = None,
             if current is not None:
                 yield current
                 current = None
+            memctx.stream = stream
             yield memctx
             continue
         if current is not None:
@@ -201,17 +208,39 @@ def parse_csvlog(handle, source: str) -> Iterator[LogRecord]:
             host=row["connection_from"], sqlstate=row["sql_state_code"], detail=row.get("detail", ""),
             hint=row.get("hint", ""), statement=row.get("query", ""), context=row.get("context", ""),
             backend_type=row.get("backend_type", ""), application=row.get("application_name", ""),
+            session_id=row.get("session_id", ""), query_id=row.get("query_id", ""),
+            leader_pid=_int(row.get("leader_pid")),
         )
 
 
-def iter_cloudwatch_events(payload) -> Iterator[tuple[datetime | None, str, str]]:
+def _jsonlog_record(row: dict, source: str, line_no: int, stream: str = "",
+                    fallback_ts: datetime | None = None) -> LogRecord:
+    match = re.match(TS_PATTERN, str(row.get("timestamp", "")))
+    ts = parse_timestamp(match.group("ts"), match.group("tz")) if match else fallback_ts
+    def value(key):
+        return str(row.get(key) or "")
+    return LogRecord(ts=ts, pid=_int(row.get("pid")), level=value("error_severity") or "LOG",
+                     message=value("message"), source=source, line_no=line_no,
+                     user=value("user"), db=value("dbname"), host=value("remote_host"),
+                     sqlstate=value("state_code"), detail=value("detail"), hint=value("hint"),
+                     statement=value("statement"), context=value("context"),
+                     backend_type=value("backend_type"), application=value("application_name"),
+                     session_id=value("session_id"), query_id=value("query_id"),
+                     leader_pid=_int(row.get("leader_pid")), stream=stream)
+
+
+def iter_cloudwatch_events(payload, inherited_stream: str = "") -> Iterator[tuple[datetime | None, str, str]]:
     """Yield (timestamp, message, log_stream) from any CloudWatch-shaped JSON."""
     if isinstance(payload, list):
+        if payload and all(isinstance(item, dict) and "field" in item and "value" in item for item in payload):
+            yield from iter_cloudwatch_events({item["field"]: item["value"] for item in payload}, inherited_stream)
+            return
         for item in payload:
-            yield from iter_cloudwatch_events(item)
+            yield from iter_cloudwatch_events(item, inherited_stream)
         return
     if not isinstance(payload, dict):
         return
+    stream = str(payload.get("logStreamName", payload.get("@logStream", inherited_stream)))
     message = payload.get("message", payload.get("@message"))
     if isinstance(message, str):
         raw_ts = payload.get("timestamp", payload.get("@timestamp"))
@@ -221,15 +250,16 @@ def iter_cloudwatch_events(payload) -> Iterator[tuple[datetime | None, str, str]
         elif isinstance(raw_ts, str):
             match = re.match(TS_PATTERN, raw_ts)
             ts = parse_timestamp(match.group("ts"), match.group("tz")) if match else None
-        yield ts, message, str(payload.get("logStreamName", payload.get("@logStream", "")))
+        yield ts, message, stream
         return
-    for key in ("events", "results", "logEvents", "Records"):
+    containers = ("events", "results", "logEvents", "Records")
+    for key in containers:
         if key in payload:
-            yield from iter_cloudwatch_events(payload[key])
-    if "results" not in payload and "events" not in payload and "logEvents" not in payload:
+            yield from iter_cloudwatch_events(payload[key], stream)
+    if not any(key in payload for key in containers):
         for value in payload.values():
             if isinstance(value, (list, dict)):
-                yield from iter_cloudwatch_events(value)
+                yield from iter_cloudwatch_events(value, stream)
 
 
 def parse_cloudwatch_json(handle, source: str) -> Iterator[LogRecord]:
@@ -246,8 +276,15 @@ def parse_cloudwatch_json(handle, source: str) -> Iterator[LogRecord]:
                     documents.append(json.loads(line))
                 except json.JSONDecodeError:
                     continue
-    yield from _records_from_events(
-        (event for document in documents for event in iter_cloudwatch_events(document)), source)
+    events = []
+    for index, document in enumerate(documents, 1):
+        rows = document if isinstance(document, list) else [document]
+        for row in rows:
+            if isinstance(row, dict) and "error_severity" in row:
+                yield _jsonlog_record(row, source, index)
+            else:
+                events.extend(iter_cloudwatch_events(row))
+    yield from _records_from_events(events, source)
 
 
 def parse_cloudwatch_csv(handle, source: str) -> Iterator[LogRecord]:
@@ -269,13 +306,27 @@ def parse_cloudwatch_csv(handle, source: str) -> Iterator[LogRecord]:
 
 
 def _records_from_events(events, source: str) -> Iterator[LogRecord]:
-    line_no = 0
+    # A single PostgreSQL error can be split into several CloudWatch events.
+    # Keep one parser state per stream so DETAIL/STATEMENT and multiline SQL survive,
+    # without joining identical PIDs from different database instances.
+    streams: dict[str, list] = {}
     for ts, message, stream in events:
-        lines = message.splitlines() or [message]
-        for record in parse_text_lines(lines, source, fallback_ts=ts, line_offset=line_no):
-            record.stream = stream
-            yield record
-        line_no += len(lines)
+        streams.setdefault(stream, []).append((ts, message))
+    for stream, entries in streams.items():
+        # CloudWatch exports can be reverse chronological; attachment order matters.
+        entries.sort(key=lambda item: (item[0] is None, item[0] or datetime.max.replace(tzinfo=timezone.utc)))
+        lines = []
+        for index, (ts, message) in enumerate(entries, 1):
+            try:
+                row = json.loads(message)
+            except (ValueError, TypeError):
+                row = None
+            if isinstance(row, dict) and "error_severity" in row:
+                # Structured jsonlog carries its own error/statement association.
+                yield _jsonlog_record(row, source, index, stream, ts)
+            else:
+                lines.extend((line, ts, stream) for line in (message.splitlines() or [message]))
+        yield from parse_text_lines(lines, source)
 
 
 # ---------------------------------------------------------------------------

@@ -33,6 +33,7 @@ class MemoryDump:
     grand_used: int = 0
     first_where: str = ""
     pid: int | None = None
+    attribution: str = "proximity_only"
 
     @property
     def complete(self) -> bool:
@@ -121,7 +122,7 @@ class DumpAssembler:
             return self.orphan
         current = self.by_pid.get(record.pid)
         if current is None or starts_new or current.complete:
-            current = MemoryDump(first_where=record.where, pid=record.pid)
+            current = MemoryDump(first_where=record.where, pid=record.pid, attribution="pid_matched")
             self.by_pid[record.pid] = current
         return current
 
@@ -136,7 +137,8 @@ class DumpAssembler:
 
 
 CONTEXT_CATEGORIES: list[tuple[re.Pattern, str]] = [
-    (re.compile(r"^(MessageContext|Planner.*|PlannerInfo|GEQO.*|join_search.*|RelOptInfo.*|EquivalenceClass.*|ParamListInfo|Unnamed prepared statement|unnamed_stmt.*)$", re.I), "planning"),
+    (re.compile(r"^(MessageContext|ParamListInfo)$", re.I), "protocol"),
+    (re.compile(r"^(Planner.*|PlannerInfo|GEQO.*|join_search.*|RelOptInfo.*|EquivalenceClass.*|ParamListInfo|Unnamed prepared statement|unnamed_stmt.*)$", re.I), "planning"),
     (re.compile(r"^(CacheMemoryContext|index info|relation rules|Relcache by OID|smgr relation table|TypCacheContext|Operator class cache|Record information cache|PrivateRefCount|Sequence values|RI (compare|query|constraint) cache|CachedPlanSource|CachedPlanQuery|CachedPlan|SPI Plan|PLpgSQL function|Prepared Queries|partition directory|PartitionDirectory.*|Partition.*)$", re.I), "relcache_plancache"),
     (re.compile(r"^(HashBatchContext|HashTableContext|HashBatchFiles|HashSpillContext|HashAgg.*|Hash Agg.*|hash .*)$", re.I), "hash_join_aggregate"),
     (re.compile(r"^(TupleSort.*|Tuplesort.*|Sort.*|btree.*|GIN.*|GiST.*|BRIN.*|SP-GiST.*)$", re.I), "sort_index_build"),
@@ -152,7 +154,8 @@ CONTEXT_CATEGORIES: list[tuple[re.Pattern, str]] = [
 ]
 
 CATEGORY_MEANING = {
-    "planning": "Planner working memory. For unnamed/server-side prepared statements this is spent in the Bind step, before any row is read: huge plans (many partitions without pruning on the bound parameter, generic plans, giant IN/ANY lists, many joins) and oversized bind parameter values live here.",
+    "protocol": "Protocol/message memory; may contain SQL parse/bind inputs and parameter values. This context alone does not prove planning failure or exclude execution.",
+    "planning": "Planner-associated working memory. For unnamed/server-side prepared statements this is spent in the Bind step, before any row is read: huge plans (many partitions without pruning on the bound parameter, generic plans, giant IN/ANY lists, many joins) and oversized bind parameter values live here.",
     "relcache_plancache": "Per-connection catalog and plan caches. Grows with the number of distinct tables/indexes/partitions a session touches and with cached generic plans; it never shrinks while the connection lives, so long-lived pooled connections multiply it.",
     "hash_join_aggregate": "Hash join / hash aggregate build side. Bounded by work_mem x hash_mem_multiplier per node per parallel worker, but a bad row estimate on the build side blows through it (HashAgg spills only from PG13+).",
     "sort_index_build": "Sort or index build memory (work_mem for sorts, maintenance_work_mem for CREATE INDEX / REINDEX / autovacuum index cleanup).",

@@ -25,20 +25,20 @@ class SampleLogTests(unittest.TestCase):
 
     def test_two_incidents_of_different_kinds(self):
         self.assertEqual(self.result["summary"]["incident_count"], 2)
-        self.assertEqual([i["kind"] for i in self.result["incidents"]], ["kernel_oom_kill", "backend_oom"])
+        self.assertEqual([i["kind"] for i in self.result["incidents"]], ["process_sigkill", "backend_oom"])
         self.assertEqual(self.result["summary"]["worst_severity"], "critical")
 
-    def test_kill_victim_died_in_bind_phase(self):
+    def test_parse_completion_does_not_prove_death_in_bind(self):
         incident = self.result["incidents"][0]
         victim = incident["victim"]
         self.assertEqual((victim["pid"], victim["user"], victim["database"], victim["process_type"]), (23145, "app_user", "orders", "client backend"))
-        self.assertEqual(victim["phase_at_death"]["phase"], "bind")
-        self.assertEqual(victim["phase_at_death"]["confidence"], "high")
+        self.assertEqual(victim["phase_at_death"]["phase"], "bind or later (unconfirmed)")
+        self.assertEqual(victim["phase_at_death"]["confidence"], "low")
         self.assertEqual(victim["phase_at_death"]["seconds_from_last_activity"], 43.0)
         self.assertTrue(victim["statement"].startswith("SELECT o.order_id, o.status, l.sku"))
-        self.assertEqual(incident["causes"][0]["label"], "Planning-time memory blow-up at Bind (statement never reached execution)")
-        self.assertTrue(any(r["title"].startswith("Treat this as a planning problem") for r in incident["recommendations"]))
-        self.assertFalse(any(r["title"].startswith("Capture protocol phases") for r in incident["recommendations"]))
+        self.assertFalse(any("never reached execution" in c["label"] for c in incident["causes"]))
+        self.assertFalse(any(r["title"].startswith("Treat this as a planning problem") for r in incident["recommendations"]))
+        self.assertTrue(any(r["title"].startswith("Capture protocol phases") for r in incident["recommendations"]))
 
     def test_blast_radius_and_recovery_timeline(self):
         blast = self.result["incidents"][0]["blast_radius"]
@@ -55,7 +55,7 @@ class SampleLogTests(unittest.TestCase):
         self.assertEqual(pressure["top_temp_files"][0]["pid"], 23161)
         self.assertEqual(pressure["slowest_steps"][0]["ms"], 48211.552)
         self.assertEqual(pressure["slowest_bind_steps"][0]["pid"], 23145)
-        self.assertTrue(pressure["full_phase_logging"])
+        self.assertIsNone(pressure["full_phase_logging"])
         self.assertEqual(pressure["autovacuum_runs"], 1)
 
     def test_backend_oom_gets_stderr_dump_and_planner_classification(self):
@@ -66,9 +66,9 @@ class SampleLogTests(unittest.TestCase):
         self.assertEqual(memory["grand_total_bytes"], 4031964856)
         self.assertEqual(memory["hidden_children"], 87)
         self.assertEqual(memory["top_contexts"][0]["name"], "MessageContext")
-        self.assertEqual(memory["dominant_category"], "planning")
+        self.assertEqual(memory["dominant_category"], "protocol")
         self.assertEqual(memory["index_info_contexts"], 3)
-        self.assertEqual(incident["victim"]["phase_at_death"]["phase"], "bind")
+        self.assertEqual(incident["victim"]["phase_at_death"]["phase"], "bind or later (unconfirmed)")
 
     def test_renderers_cover_both_incidents(self):
         text = render_text(self.result)
@@ -91,8 +91,8 @@ class InferenceTests(unittest.TestCase):
             "2024-05-01 10:03:00 UTC::@:[1]:DETAIL:  Failed process was running: SELECT big()",
         ])
         victim = analyze_text(log)["incidents"][0]["victim"]
-        self.assertEqual(victim["phase_at_death"]["phase"], "execute")
-        self.assertEqual(victim["phase_at_death"]["confidence"], "high")
+        self.assertEqual(victim["phase_at_death"]["phase"], "execute or idle (unconfirmed)")
+        self.assertEqual(victim["phase_at_death"]["confidence"], "low")
 
     def test_log_statement_execute_line_means_execution_started(self):
         log = "\n".join([
@@ -111,7 +111,7 @@ class InferenceTests(unittest.TestCase):
         incident = result["incidents"][0]
         self.assertEqual(incident["victim"]["process_type"], "checkpointer")
         self.assertEqual(incident["victim"]["phase_at_death"]["phase"], "unknown")
-        self.assertIn("OOM killer chose a background process", incident["causes"][0]["label"])
+        self.assertIn("Background process received SIGKILL", incident["causes"][0]["label"])
         self.assertTrue(any("parse/bind/execute" in note for note in result["notes"]))
 
     def test_parallel_worker_kill_points_at_leader(self):
@@ -122,7 +122,7 @@ class InferenceTests(unittest.TestCase):
         ])
         victim = analyze_text(log)["incidents"][0]["victim"]
         self.assertEqual((victim["pid"], victim["leader_pid"]), (612, 500))
-        self.assertEqual(victim["phase_at_death"]["phase"], "execute")
+        self.assertEqual(victim["phase_at_death"]["phase"], "execute or idle (unconfirmed)")
 
     def test_incident_grouping_respects_gap(self):
         log = "\n".join([
