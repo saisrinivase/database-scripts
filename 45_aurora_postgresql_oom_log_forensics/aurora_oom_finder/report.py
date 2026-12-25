@@ -38,6 +38,8 @@ def render_text(result: dict) -> str:
         out.append(f"Engine versions : {', '.join(inp['postgres_versions'])}")
     out.append(f"Result          : {summary['headline']}")
     out.append("")
+    for marker in result.get("unassociated_recovery_markers",[]):
+        out.append(f"Unassociated recovery marker: {marker['kind']} {marker['at']} {marker['where']} — cause unknown")
     for failure in result.get("bind_failures", []):
         out.append(f"Bind failure · PID {failure['pid']} · {failure['where']}: {failure['message']}")
         out.append(f"Next step: {failure['next_action']}")
@@ -69,6 +71,7 @@ def render_text(result: dict) -> str:
         if memory:
             out.append(f"  Memory dump ({memory['context_lines']} contexts, grand total {_human(memory['grand_total_bytes'])}) - dominant: {memory['dominant_category']}")
             out.append(f"    {memory['dominant_meaning']}")
+            out.append(f"    Dump attribution: {memory['attribution']}; PID {memory.get('dump_pid')} (not query causality)")
             for ctx in memory["top_contexts"]:
                 idents = f"  e.g. {ctx['idents'][0]}" if ctx.get("idents") else ""
                 out.append(f"    {ctx['share_pct']:>5}%  {_human(ctx['total']):>10}  {ctx['name']} x{ctx['count']} [{ctx['category']}]{idents}")
@@ -92,6 +95,18 @@ def render_text(result: dict) -> str:
             out.append("    Largest temp files:")
             for temp in pressure["top_temp_files"][:3]:
                 out.append(f"      {_human(temp['size']):>10}  PID {temp['pid']}  {temp['query']}")
+        corr = incident.get("correlation")
+        if corr:
+            out.append("  Reader incident correlation — root cause not established")
+            out.append(f"    Instance scope: {corr['scope']}; AWS Support window match={corr['support_window_match']}")
+            out.append(f"    Pre-incident OS samples: {corr['preincident_samples']}, last sample {corr['nearest_sample_seconds']}s before first marker")
+            for candidate in corr["resident_memory_candidates"]:
+                out.append(f"    PID {candidate['pid']} RSS {_human(candidate['rss_kib']*1024)} at {candidate['at']}; PID overlap={candidate['log_pid_overlap']} (not session proof)")
+            out.append("    Native peaks: " + corr["native_note"])
+            for candidate in corr["native_peak_candidates"]:
+                out.append(f"    Query {candidate['query_id']} / plan {candidate['plan_id']} historical peak {_human(candidate['max_exec_peak_bytes'])} at snapshot {candidate['snapshot_time']}; query ID overlap={candidate['query_id_overlap']}")
+            for gap in corr["evidence_gaps"]:
+                out.append("    Evidence gap: " + gap)
         attribution = incident.get("query_attribution", {})
         out.append("  Query attribution")
         out.append("    " + attribution.get("summary", ""))
@@ -155,6 +170,11 @@ def render_html(result: dict) -> str:
         parts.append(f"<p class='muted'>Engine versions seen: {_e(', '.join(inp['postgres_versions']))}</p>")
     parts.append("<table><tr><th>Source</th><th>Format</th></tr>" + "".join(f"<tr><td>{_e(s['name'])}</td><td>{_e(s['kind'])}</td></tr>" for s in inp["sources"]) + "</table></details></div>")
 
+    if result.get("correlation"):
+        c=result["correlation"]
+        parts.append(f"<div class='card'><h2>Evidence coverage</h2><p>AWS Support window: {_e(c['support_window'] or 'Not supplied')}</p><p>Enhanced Monitoring samples accepted: {c['em_samples_accepted']}; rejected: {c['em_samples_rejected']}. Native snapshot supplied: {_e(c['native_snapshot_supplied'])}.</p><ul>"+"".join(f"<li>{_e(note)}</li>" for note in c["notes"])+"</ul></div>")
+    if result.get("unassociated_recovery_markers"):
+        parts.append("<div class='card'><h2>Unassociated recovery markers</h2><p>Startup or recovery was observed outside recognized memory incidents; OOM cause not established.</p><table><tr><th>Time</th><th>Marker</th><th>Source</th></tr>"+"".join(f"<tr><td>{_e(m['at'])}</td><td>{_e(m['kind'])}</td><td>{_e(m['where'])}</td></tr>" for m in result["unassociated_recovery_markers"])+"</table></div>")
     if result.get("bind_failures"):
         parts.append("<div class='card'><h2>Explicit Bind failures</h2>")
         for failure in result["bind_failures"]:
@@ -173,6 +193,18 @@ def render_html(result: dict) -> str:
             parts.append(f"<p class='muted'>Log stream: {_e(incident['stream'])}</p>")
         conclusion = incident.get("conclusion", {})
         parts.append(f"<h3>Conclusion</h3><p><b>{_e(conclusion.get('finding', ''))}</b><br>{_e(conclusion.get('evidence', ''))}</p><p><b>Next step:</b> {_e(conclusion.get('next_action', ''))}</p>")
+        corr = incident.get("correlation")
+        if corr:
+            parts.append("<h3>Reader incident evidence</h3><p><b>Root cause not established.</b> Separate log evidence, PID observations and historical native peaks.</p>")
+            parts.append(f"<dl><dt>Reader scope</dt><dd>{_e(corr['scope'])}</dd><dt>AWS Support window match</dt><dd>{_e(corr['support_window_match'])}</dd><dt>Pre-incident OS samples</dt><dd>{corr['preincident_samples']}</dd><dt>Nearest sample before marker</dt><dd>{_e(_seconds(corr['nearest_sample_seconds']))}</dd><dt>Minimum OS free memory</dt><dd>{_e(_human(corr['os_free_min_kib']*1024) if corr['os_free_min_kib'] is not None else 'Unavailable')}</dd></dl>")
+            if corr["resident_memory_candidates"]:
+                parts.append("<h4>Observed process RSS (not query memory)</h4><table><tr><th>PID</th><th>Peak sampled RSS</th><th>Time</th><th>Log PID overlap</th></tr>"+"".join(
+                    f"<tr><td>{p['pid']}</td><td>{_e(_human(p['rss_kib']*1024))}</td><td>{_e(p['at'])}</td><td>{_e(p['log_pid_overlap'])}</td></tr>" for p in corr["resident_memory_candidates"])+"</table>")
+            parts.append(f"<h4>Native historical query/plan peaks</h4><p>{_e(corr['native_note'])}</p>")
+            if corr["native_peak_candidates"]:
+                parts.append("<table><tr><th>Query ID</th><th>Plan ID</th><th>Max execution memory</th><th>Max planning memory</th><th>Snapshot time</th><th>Log query ID overlap</th></tr>"+"".join(
+                    f"<tr><td>{_e(p['query_id'])}</td><td>{_e(p['plan_id'])}</td><td>{_e(_human(p['max_exec_peak_bytes']))}</td><td>{_e(_human(p['max_plan_peak_bytes']))}</td><td>{_e(p['snapshot_time'])}</td><td>{_e(p['query_id_overlap'])}</td></tr>" for p in corr["native_peak_candidates"])+"</table>")
+            parts.append("<p class='muted'>RSS includes shared pages. PID and query-ID matches are candidates, not proof of the same execution.</p><ul>"+"".join(f"<li>{_e(gap)}</li>" for gap in corr["evidence_gaps"])+"</ul>")
         attribution = incident.get("query_attribution", {})
         parts.append(f"<h3>Query attribution</h3><p>{_e(attribution.get('summary', ''))}</p>")
         parts.append("<details><summary>Query evidence and investigation details</summary>")
@@ -206,7 +238,7 @@ def render_html(result: dict) -> str:
 
         memory = incident.get("memory")
         if memory:
-            parts.append(f"<h3>Memory dump &mdash; dominant: {_e(memory['dominant_category'])}</h3><p class='muted'>{_e(memory['dominant_meaning'])} Grand total {_e(_human(memory['grand_total_bytes']))} across {memory['context_lines']} contexts.</p>")
+            parts.append(f"<h3>Memory dump &mdash; dominant: {_e(memory['dominant_category'])}</h3><p class='muted'>{_e(memory['dominant_meaning'])} Grand total {_e(_human(memory['grand_total_bytes']))} across {memory['context_lines']} contexts. Attribution: {_e(memory['attribution'])}; dump PID {_e(memory.get('dump_pid'))}.</p>")
             parts.append("<table><tr><th>Share</th><th>Total</th><th>Context</th><th>Instances</th><th>Category</th><th>Example ident</th></tr>" + "".join(
                 f"<tr><td>{c['share_pct']}%</td><td>{_e(_human(c['total']))}</td><td>{_e(c['name'])}</td><td>{c['count']}</td><td>{_e(c['category'])}</td><td>{_e(c['idents'][0] if c.get('idents') else '')}</td></tr>" for c in memory["top_contexts"]) + "</table>")
 

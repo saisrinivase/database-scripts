@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from .analyzer import analyze
+from .correlation import correlate
 from .parser import sources_from_bytes
 from .report import render_html, render_json, render_text
 
@@ -29,8 +30,16 @@ button{background:#ff9900;border:0;padding:10px 18px;border-radius:6px;font-weig
 <form method='post' action='/analyze' enctype='multipart/form-data'>
 <label>Log files</label><input type='file' name='logs' multiple required>
 <p class='muted'>postgresql.log text (RDS prefix), csvlog, CloudWatch JSON/CSV exports, .gz and .zip bundles. Several files are analysed as one timeline in the order given.</p>
-<label>Instance / cluster label (optional)</label><input type='text' name='instance' placeholder='prod-aurora-writer'>
+<label>Instance / cluster label (optional)</label><input type='text' name='instance' placeholder='affected-reader'>
 <label>Lookback minutes before each incident</label><input type='number' name='lookback' value='10' min='1' max='240'>
+<label>AWS Support window (optional, UTC or explicit offset)</label>
+<input type='text' name='support_start' placeholder='2026-01-01T10:00:00Z'>
+<input type='text' name='support_end' placeholder='2026-01-01T10:30:00Z'>
+<label>Exact PostgreSQL CloudWatch log stream (optional)</label><input type='text' name='log_stream'>
+<label>Reader immutable resource ID (required for Enhanced Monitoring)</label><input type='text' name='resource_id'>
+<label>Enhanced Monitoring JSON export (optional)</label><input type='file' name='em' accept='.json'>
+<label>Pre-incident pgHealth native peak snapshot JSON (optional)</label><input type='file' name='peaks' accept='.json'>
+<p class='muted'>Only use logs and optional evidence from the same reader. Missing data is not a healthy result. Reports may contain sensitive SQL; keep them local.</p>
 <label>Output</label>
 <select name='format'><option value='html'>HTML report</option><option value='text'>Plain text</option><option value='json'>JSON</option></select>
 <br><button type='submit'>Analyse</button></form>
@@ -76,6 +85,13 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             lookback = 10
         result = analyze(sources, lookback_minutes=lookback, instance=fields.get("instance", "").strip())
+        try:
+            result = correlate(result, reader=fields.get("instance","").strip(), log_stream=fields.get("log_stream","").strip(),
+                resource_id=fields.get("resource_id","").strip(), support_start=fields.get("support_start","").strip(),
+                support_end=fields.get("support_end","").strip(), em=json.loads(fields["em"]) if fields.get("em") else None,
+                peaks=json.loads(fields["peaks"]) if fields.get("peaks") else None)
+        except (ValueError, TypeError):
+            return self._send(400, "text/plain", b"Evidence input rejected. Check timestamps, reader identity and JSON format.")
         fmt = fields.get("format", "").lower() or ("json" if "application/json" in self.headers.get("Accept", "") else "html")
         if fmt == "json":
             self._send(200, "application/json", render_json(result).encode("utf-8"))
@@ -106,7 +122,9 @@ def parse_multipart(content_type: str, body: bytes) -> tuple[list[tuple[str, byt
         name = part.get_param("name", header="content-disposition")
         filename = part.get_filename()
         payload = part.get_payload(decode=True) or b""
-        if filename:
+        if filename and name in ("em","peaks"):
+            fields[name] = payload.decode("utf-8", "replace")
+        elif filename:
             files.append((filename.replace("\\", "/").rsplit("/", 1)[-1] or "upload.log", payload))
         elif name:
             fields[name] = payload.decode("utf-8", "replace")

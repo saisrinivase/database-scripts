@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from .parser import MEMCTX_GRAND_LINE, MEMCTX_LINE, MEMCTX_MORE_LINE, LogRecord
 
@@ -34,6 +35,10 @@ class MemoryDump:
     first_where: str = ""
     pid: int | None = None
     attribution: str = "proximity_only"
+    last_seq: int = 0
+    last_ts: datetime | None = None
+    source: str = ""
+    session_id: str = ""
 
     @property
     def complete(self) -> bool:
@@ -103,6 +108,9 @@ class DumpAssembler:
             return False
         kind, fields = parsed
         target = self._target(record, kind, fields)
+        target.last_seq, target.last_ts, target.source = record.seq, record.ts, record.source
+        if record.session_id:
+            target.session_id = record.session_id
         if kind == "context":
             if len(target.contexts) < self.MAX_LINES:
                 target.contexts.append(ContextLine(fields["name"], fields["level"], fields["total"], fields["used"], fields["ident"]))
@@ -117,22 +125,34 @@ class DumpAssembler:
     def _target(self, record: LogRecord, kind: str, fields: dict) -> MemoryDump:
         starts_new = kind == "context" and fields["level"] == 0
         if record.pid is None:
-            if self.orphan is None or starts_new or self.orphan.complete:
+            if self.orphan is None or starts_new or self.orphan.complete or self.orphan.source != record.source:
                 self.orphan = MemoryDump(first_where=record.where)
             return self.orphan
         current = self.by_pid.get(record.pid)
-        if current is None or starts_new or current.complete:
+        if current is None or starts_new or current.complete or current.source != record.source or (record.session_id and current.session_id and current.session_id != record.session_id):
             current = MemoryDump(first_where=record.where, pid=record.pid, attribution="pid_matched")
             self.by_pid[record.pid] = current
         return current
 
-    def claim(self, pid: int | None) -> MemoryDump | None:
-        """Hand the most relevant dump to an out-of-memory error and forget it."""
-        if pid is not None and pid in self.by_pid:
-            return self.by_pid.pop(pid)
-        dump, self.orphan = self.orphan, None
-        if dump is not None:
-            dump.pid = pid
+    def claim(self, record: LogRecord) -> MemoryDump | None:
+        """Require a recent dump from the same source; orphan proximity is weak evidence."""
+        pid = record.pid
+        dump = self.by_pid.pop(pid, None) if pid is not None else None
+        if dump is None:
+            dump, self.orphan = self.orphan, None
+        if dump is None or dump.source != record.source:
+            return None
+        gap = record.seq - dump.last_seq
+        if not 0 <= gap <= (5 if dump.attribution == "proximity_only" else 100):
+            return None
+        if dump.last_ts is not None and record.ts is not None:
+            if not 0 <= (record.ts-dump.last_ts).total_seconds() <= 5:
+                return None
+        if dump.session_id and record.session_id and dump.session_id != record.session_id:
+            return None
+        if dump.attribution != "proximity_only" and dump.session_id and dump.session_id == record.session_id and record.ts and dump.last_ts:
+            dump.attribution = "session_matched"
+        # Do not assign an unprefixed dump a fabricated PID.
         return dump
 
 

@@ -22,11 +22,11 @@ from .evidence import query_attribution
 from .memctx import CATEGORY_MEANING, DumpAssembler, MemoryDump
 from .parser import LogRecord, LogSource, iter_records
 
-TOOL_VERSION = "0.1.0"
+TOOL_VERSION = "0.2.0"
 
 KILL = re.compile(r"^(?P<ptype>.+?) \(PID (?P<pid>\d+)\) was terminated by signal (?P<sig>\d+)(?:: (?P<signame>.+))?$")
 FAILED_RUNNING = re.compile(r"Failed process was running: (?P<query>.*)", re.S)
-OOM = re.compile(r"^out of memory\b")
+OOM = re.compile(r"^(?:out of memory\b|(?:could not|cannot) allocate memory\b|memory allocation failed\b)", re.I)
 OOM_DETAIL = re.compile(r"Failed on request of size (?P<size>\d+)(?: in memory context \"(?P<ctx>[^\"]+)\")?")
 SHARED = re.compile(r"^out of shared memory")
 FORK = re.compile(r"^could not fork .*?: Cannot allocate memory")
@@ -88,7 +88,9 @@ class PrimaryEvent:
 
     @property
     def failed_query(self) -> str:
-        match = FAILED_RUNNING.search(self.record.detail or "") or FAILED_RUNNING.search(self.record.message)
+        if self.kind not in ("process_sigkill", "crash_signal"):
+            return ""
+        match = FAILED_RUNNING.match(self.record.detail or "")
         return match.group("query").strip() if match else ""
 
 
@@ -104,6 +106,8 @@ class PhaseEvent:
     where: str
     name: str = ""
     param_bytes: int = 0
+    session_id: str = ""
+    query_id: str = ""
 
 
 @dataclass
@@ -181,7 +185,17 @@ class ScanResult:
     aurora_markers: int = 0
     invalid_alloc: int = 0
     phase_logging_seen: bool = False
+    records_without_timestamp: int = 0
     pending_detail: dict[int, PrimaryEvent] = field(default_factory=dict)
+
+
+def is_backend_oom(record: LogRecord) -> bool:
+    """Use structured SQLSTATE or primary error message, not SQL text or DETAIL."""
+    if record.level not in ("ERROR", "FATAL", "PANIC"):
+        return False
+    if any(pattern.match(record.message) for pattern in (SHARED, DSM, FORK, INVALID_ALLOC)):
+        return False
+    return record.sqlstate == "53200" or bool(OOM.match(record.message))
 
 
 def _ptype_label(ptype: str) -> str:
@@ -203,6 +217,8 @@ def scan(sources: list[LogSource]) -> ScanResult:
         result.level_counts[record.level] += 1
         if record.stream:
             result.streams.add(record.stream)
+        if record.ts is None:
+            result.records_without_timestamp += 1
         if record.ts is not None:
             result.first_ts = record.ts if result.first_ts is None or record.ts < result.first_ts else result.first_ts
             result.last_ts = record.ts if result.last_ts is None or record.ts > result.last_ts else result.last_ts
@@ -212,7 +228,7 @@ def scan(sources: list[LogSource]) -> ScanResult:
         message = record.message
         if "aurora" in message.lower() or "aurora" in record.application.lower():
             result.aurora_markers += 1
-        kill = KILL.match(message)
+        kill = KILL.match(message) if record.level in ("LOG", "ERROR", "FATAL", "PANIC") else None
         if kill:
             signal = int(kill.group("sig"))
             leader = PARALLEL_LEADER.search(kill.group("ptype"))
@@ -224,12 +240,12 @@ def scan(sources: list[LogSource]) -> ScanResult:
             )
             result.primaries.append(event)
             continue
-        if record.level in ("ERROR", "FATAL", "PANIC") and OOM.match(message):
+        if is_backend_oom(record):
             detail = OOM_DETAIL.search(record.detail or "")
             result.primaries.append(PrimaryEvent(
                 kind="backend_oom", record=record, victim_pid=record.pid,
                 request_size=int(detail.group("size")) if detail else None,
-                context_name=(detail.group("ctx") or "") if detail else "", dump=dumps.claim(record.pid),
+                context_name=(detail.group("ctx") or "") if detail else "", dump=dumps.claim(record),
             ))
             continue
         if record.level in ("ERROR", "FATAL", "PANIC") and SHARED.match(message):
@@ -241,7 +257,7 @@ def scan(sources: list[LogSource]) -> ScanResult:
         if FORK.match(message):
             result.primaries.append(PrimaryEvent(kind="fork_failure", record=record))
             continue
-        if RDS_EVENT.search(message):
+        if record.level in ("LOG", "ERROR", "FATAL", "PANIC", "WARNING") and not (STATEMENT_LOG.match(message) or DURATION.match(message)) and RDS_EVENT.search(message):
             result.primaries.append(PrimaryEvent(kind="rds_event", record=record))
             continue
         if INVALID_ALLOC.match(message):
@@ -339,7 +355,7 @@ def collect_context(sources: list[LogSource], incidents: list[Incident], scan_re
             if record.level in ("ERROR", "FATAL", "PANIC"):
                 incident.errors_in_window[record.level] += 1
                 # Out-of-memory errors from an earlier incident that fall inside this lookback window.
-                if OOM.match(record.message) and before_anchor and record.seq not in own_seqs[incident.index]:
+                if is_backend_oom(record) and before_anchor and record.seq not in own_seqs[incident.index]:
                     incident.prior_oom_errors += 1
             message = record.message
             duration = DURATION.match(message)
@@ -384,6 +400,7 @@ def collect_context(sources: list[LogSource], incidents: list[Incident], scan_re
 
 
 def _register_phase(incident: Incident, event: PhaseEvent, record: LogRecord) -> None:
+    event.session_id, event.query_id = record.session_id, record.query_id
     incident.phase_counts[event.phase] += 1
     if event.pid:
         bucket = incident.phases[event.pid]
@@ -429,7 +446,7 @@ def _normalise(sql: str) -> str:
     return (sql or "").strip()
 
 
-def infer_phase(incident: Incident, pid: int | None, at: datetime | None, at_seq: int, failed_query: str) -> dict:
+def infer_phase(incident: Incident, pid: int | None, at: datetime | None, at_seq: int, failed_query: str, session_id: str = "") -> dict:
     """Work out which protocol step the victim was in when it died.
 
     duration: lines are written when a step finishes, log_statement lines when
@@ -437,7 +454,8 @@ def infer_phase(incident: Incident, pid: int | None, at: datetime | None, at_seq
     last step that *completed*; the kill happened in the step after it.
     """
     history = [event for event in incident.phases.get(pid or -1, [])
-               if (event.ts <= at if event.ts is not None and at is not None else event.seq < at_seq)]
+               if (event.ts <= at if event.ts is not None and at is not None else event.seq < at_seq)
+               and (not session_id or event.session_id == session_id)]
     history.sort(key=lambda e: (e.ts is None, e.ts or datetime.min.replace(tzinfo=timezone.utc), e.seq))
     tail = [{"at": _iso(e.ts), "phase": e.phase, "logged_at": e.logged_at, "ms": e.ms,
              "query": e.query, "where": e.where} for e in history[-6:]]
@@ -478,20 +496,24 @@ def diagnose(incident: Incident, lookback_minutes: int, engine_hint: str) -> dic
     statement, statement_source = "", ""
     if victim_event.failed_query:
         statement, statement_source = victim_event.failed_query, "DETAIL: Failed process was running"
-    elif victim_event.record.statement:
+    elif victim_event.record.statement and victim_event.record.pid == victim_event.victim_pid:
         statement, statement_source = victim_event.record.statement, "STATEMENT attached to the error"
-    phase = infer_phase(incident, victim_pid, victim_event.ts, victim_event.record.seq, statement)
+    victim_session = victim_event.record.session_id if victim_event.record.pid == victim_pid else ""
+    phase = infer_phase(incident, victim_pid, victim_event.ts, victim_event.record.seq, statement, victim_session)
     if not statement and phase.get("last_logged_statement"):
         statement, statement_source = phase["last_logged_statement"], "last statement logged for the PID (not necessarily the fatal one)"
 
-    dump = next((e.dump for e in ooms if e.dump and e.dump.contexts), None)
+    dump_event = next((e for e in ooms if e.dump and e.dump.contexts and e.victim_pid == victim_event.victim_pid), None)
+    if dump_event is None:
+        dump_event = next((e for e in ooms if e.dump and e.dump.contexts), None)
+    dump = dump_event.dump if dump_event else None
     memory = None
     if dump is not None:
         top = dump.top_by_name()
         shares = dump.category_shares()
         dominant = next(iter(shares), "other")
         memory = {"grand_total_bytes": dump.grand_total, "grand_used_bytes": dump.grand_used, "context_lines": len(dump.contexts),
-                  "attribution": dump.attribution, "hidden_children": dump.hidden_children, "top_contexts": top, "category_shares_pct": shares,
+                  "attribution": dump.attribution, "dump_pid": dump.pid, "same_as_selected_victim": dump_event.victim_pid == victim_event.victim_pid, "hidden_children": dump.hidden_children, "top_contexts": top, "category_shares_pct": shares,
                   "dominant_category": dominant, "dominant_meaning": CATEGORY_MEANING.get(dominant, ""), "dump_where": dump.first_where,
                   "index_info_contexts": sum(1 for ctx in dump.contexts if ctx.name == "index info"),
                   "cached_plans": sum(1 for ctx in dump.contexts if ctx.name in ("CachedPlan", "CachedPlanSource", "SPI Plan"))}
@@ -522,7 +544,7 @@ def diagnose(incident: Incident, lookback_minutes: int, engine_hint: str) -> dic
     }
     victim = {
         "pid": victim_event.victim_pid, "leader_pid": victim_event.leader_pid, "process_type": victim_event.process_type or ("client backend" if victim_event.kind == "backend_oom" else ""),
-        "signal": victim_event.signal, "signal_name": victim_event.signal_name, "user": identity.get("user", victim_event.record.user),
+        "signal": victim_event.signal, "signal_name": victim_event.signal_name, "session_id": victim_session, "user": identity.get("user", victim_event.record.user),
         "database": identity.get("db", victim_event.record.db), "client": identity.get("host", victim_event.record.host),
         "application": identity.get("application", ""), **captured_sql(statement), "statement_source": statement_source,
         "statement_status": "captured" if statement and not statement_source.startswith("last statement") else ("candidate" if statement else "not_captured"),
@@ -530,6 +552,12 @@ def diagnose(incident: Incident, lookback_minutes: int, engine_hint: str) -> dic
         "phase_at_death": phase, "request_size_bytes": victim_event.request_size, "allocation_context": victim_event.context_name,
     }
     causes = _rank_causes(kind, victim, memory, pressure, incident, phase)
+    # A dump without verified session/time attribution is a clue, not high-confidence culprit evidence.
+    if memory and (memory["attribution"] != "session_matched" or not memory["same_as_selected_victim"]):
+        for cause in causes:
+            if "dump" in cause["label"].lower() or "cache growth" in cause["label"].lower():
+                cause["confidence"] = "low"
+                cause["evidence"] += " Dump attribution is limited; do not treat this as the selected victim’s memory."
     blast = {"collateral_terminations": incident.collateral, "postmaster_reinitialized": incident.reinit,
              "connection_attempts_rejected_in_recovery": incident.in_recovery_rejections, "crash_recovery_seconds": redo_seconds,
              "seconds_until_ready": recovery_seconds, "ready_at": _iso(incident.ready_at), "last_known_up": _iso(incident.interrupted_at)}
@@ -568,7 +596,9 @@ def _primary_dict(event: PrimaryEvent) -> dict:
             "process_type": event.process_type, "signal": event.signal, "leader_pid": event.leader_pid,
             "user": event.record.user, "database": event.record.db, "client": event.record.host,
             "message": _trim(event.record.message, 300), "detail": _trim(event.record.detail, 600), "where": event.record.where,
-            "request_size_bytes": event.request_size, "allocation_context": event.context_name}
+            "request_size_bytes": event.request_size, "allocation_context": event.context_name,
+            "sqlstate": event.record.sqlstate, "session_id": event.record.session_id if event.victim_pid == event.record.pid else "",
+            "query_id": event.record.query_id if event.victim_pid == event.record.pid else ""}
 
 
 def _severity(kind: str, incident: Incident, ooms: list[PrimaryEvent]) -> str:
@@ -690,7 +720,15 @@ def analyze(sources: list[LogSource], lookback_minutes: int = 10, gap_seconds: i
         notes.append("No parse/bind/execute duration lines found. Capture phase and error-statement logs on a controlled test system; missing completions alone cannot prove the failure phase.")
     if scan_result.versions:
         notes.append("PostgreSQL versions seen at startup: " + ", ".join(scan_result.versions))
-    headline = (f"{len(diagnosed)} memory incident(s): " + ", ".join(f"{count} x {KIND_LABEL[kind]}" for kind, count in by_kind.most_common())) if diagnosed else "No out-of-memory signatures found in the supplied logs."
+    standalone_recovery = [{"kind": name, "at": _iso(record.ts), "where": record.where, "stream": record.stream}
+                           for name, record in scan_result.lifecycle
+                           if name in ("reinit","interrupted","not_shutdown","starting","ready","redo_start","redo_done")
+                           and not any(i.contains(record) for i in incidents)]
+    if standalone_recovery:
+        notes.append(f"{len(standalone_recovery)} startup/recovery markers outside recognized memory-incident windows. Cause not established.")
+    if scan_result.records_without_timestamp:
+        notes.append(f"{scan_result.records_without_timestamp} records lack recognized timestamps (including unprefixed dumps); time correlation may be incomplete.")
+    headline = (f"{len(diagnosed)} memory incident(s): " + ", ".join(f"{count} x {KIND_LABEL[kind]}" for kind, count in by_kind.most_common())) if diagnosed else ("No out-of-memory signatures; startup/recovery evidence found, cause not established." if standalone_recovery else "No out-of-memory signatures recognized; evidence insufficient to establish health.")
     return {
         "tool": {"name": "aurora-oom-finder", "version": TOOL_VERSION},
         "input": {
@@ -701,9 +739,10 @@ def analyze(sources: list[LogSource], lookback_minutes: int = 10, gap_seconds: i
             "aurora_markers": scan_result.aurora_markers, "log_streams": sorted(scan_result.streams),
         },
         "summary": {"incident_count": len(diagnosed), "by_kind": dict(by_kind), "by_severity": dict(by_severity), "headline": headline,
-                    "worst_severity": max((item["severity"] for item in diagnosed), key=lambda s: SEVERITY_RANK[s], default="none")},
+                    "worst_severity": max((item["severity"] for item in diagnosed), key=lambda s: SEVERITY_RANK[s], default="review" if standalone_recovery else "unknown")},
         "incidents": diagnosed,
         "bind_failures": bind_failures,
+        "unassociated_recovery_markers": standalone_recovery,
         "notes": notes,
     }
 
