@@ -134,9 +134,14 @@ def parse_timestamp(text: str | None, tz: str | None) -> datetime | None:
     zone = timezone.utc
     if tz and tz not in _KNOWN_TZ:
         offset = re.fullmatch(r"([+-])(\d{2}):?(\d{2})?", tz)
+        if not offset:
+            return None  # Never assume an unfamiliar timezone is UTC.
         if offset:
             sign = 1 if offset.group(1) == "+" else -1
-            zone = timezone(sign * timedelta(hours=int(offset.group(2)), minutes=int(offset.group(3) or 0)))
+            try:
+                zone = timezone(sign * timedelta(hours=int(offset.group(2)), minutes=int(offset.group(3) or 0)))
+            except ValueError:
+                return None
     return value.replace(tzinfo=zone)
 
 
@@ -164,8 +169,17 @@ def parse_text_lines(lines, source: str, fallback_ts: datetime | None = None,
         if match:
             groups = match.groupdict()
             level = groups["level"]
+            # VERBOSE log output can put SQLSTATE immediately after severity.
+            msg = groups["msg"]
+            code = groups.get("sqlstate") or ""
+            verbose = re.match(r"^([0-9A-Z]{5}):\s+(.*)$", msg) if level in ("ERROR","FATAL","PANIC") else None
+            if verbose:
+                code, msg = verbose.groups()
             ts = parse_timestamp(groups.get("ts"), groups.get("tz")) or fallback_ts
-            if level in ATTACHMENT_LEVELS and current is not None and (current.pid == _int(groups.get("pid")) or groups.get("pid") is None):
+            if (level in ATTACHMENT_LEVELS and current is not None and current.stream == stream
+                    and current.level in PRIMARY_LEVELS
+                    and (current.pid == _int(groups.get("pid")) or groups.get("pid") is None)
+                    and (ts is None or current.ts is None or 0 <= (ts-current.ts).total_seconds() <= 5)):
                 current_field = {"DETAIL": "detail", "HINT": "hint", "STATEMENT": "statement",
                                  "CONTEXT": "context", "QUERY": "statement", "LOCATION": "context"}[level]
                 existing = getattr(current, current_field)
@@ -174,9 +188,9 @@ def parse_text_lines(lines, source: str, fallback_ts: datetime | None = None,
             if current is not None:
                 yield current
             current = LogRecord(
-                ts=ts, pid=_int(groups.get("pid")), level=level, message=groups["msg"], source=source,
+                ts=ts, pid=_int(groups.get("pid")), level=level, message=msg, source=source,
                 line_no=index, user=groups.get("user") or "", db=groups.get("db") or "",
-                host=groups.get("host") or "", sqlstate=groups.get("sqlstate") or "", stream=stream,
+                host=groups.get("host") or "", sqlstate=code, stream=stream,
             )
             current_field = "message"
             continue
